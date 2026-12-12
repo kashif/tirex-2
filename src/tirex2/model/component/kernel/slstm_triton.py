@@ -188,6 +188,19 @@ def slstm_triton_fw(
     cu_seqlens: torch.Tensor = None, # [B+1]
 )-> tuple[torch.Tensor, torch.Tensor]:  # [B, S, NH, HD], [B, NH, NG, HD]
     if torch.is_grad_enabled() and any(t.requires_grad for t in (x, states, weight, bias)):
+        try:
+            from fla.ops.slstm import fused_recurrent_slstm
+        except ImportError:
+            return slstm_torch(x, states, weight, bias, cu_seqlens)
+        if cu_seqlens is None and x.is_cuda and x.dtype in (torch.float32, torch.float16, torch.bfloat16):
+            # FLA expects x: [B, T, 4, H, D] (with bias added) and recurrent_weight: [H, 4, D_in, D_out]
+            x_fla = (x.permute(0, 1, 3, 2, 4).float() + bias.permute(1, 0, 2)[None, None]).to(x.dtype).contiguous()
+            w_fla = weight.transpose(-1, -2).to(x.dtype).contiguous()
+            init_state = tuple(s.contiguous() for s in states.unbind(dim=2))
+            y, final_state = fused_recurrent_slstm(
+                x_fla, w_fla, initial_state=init_state, output_final_state=True
+            )
+            return y, torch.stack(final_state, dim=2)
         return slstm_torch(x, states, weight, bias, cu_seqlens)
 
     check_tensors(x, states, weight, bias, cu_seqlens)

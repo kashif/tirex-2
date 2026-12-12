@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from .attention_block import AttentionBlock
+from .bi_fla import FLA_MODEL_TYPES, BiFLA
 from .bi_xlstm import BiXLSTM
 
 
@@ -47,7 +48,7 @@ def variate_indices(group_vector, target_mask, known_covariate_mask) -> tuple[to
 class TimeMixerConfig:
     """Configuration for time mixing model."""
 
-    model_type: Literal["bi-slstm", "bi-mlstm"]
+    model_type: str
 
     act_fn: nn.Module
 
@@ -56,6 +57,7 @@ class TimeMixerConfig:
     num_slstm_heads: int | None = None
 
     device: Literal["cpu", "cuda", "mps"] = "cuda"
+    fla_kwargs: dict[str, Any] | None = None
 
 
 @dataclass
@@ -216,14 +218,26 @@ class MultivariateBlock(nn.Module):
         nn.Module
         Time mixing module (sLSTM, mLSTM, or attention)
         """
+        if config.model_type in FLA_MODEL_TYPES:
+            return BiFLA(
+                config.embedding_dim,
+                config.num_heads,
+                block_idx=block_idx,
+                num_blocks=num_blocks,
+                cell_type=FLA_MODEL_TYPES[config.model_type],
+                dropout=self.dropout,
+                fla_kwargs=config.fla_kwargs,
+            )
+
         match config.model_type:
             case "bi-slstm":
                 cell_type, num_heads = "slstm", config.num_slstm_heads or config.num_heads
             case "bi-mlstm":
                 cell_type, num_heads = "mlstm", config.num_heads
             case _:
+                allowed = ("bi-slstm", "bi-mlstm", *sorted(FLA_MODEL_TYPES))
                 raise ValueError(
-                    f"Unknown model_type for time mixer '{config.model_type}'. Allowed 'bi-slstm' and 'bi-mlstm'"
+                    f"Unknown model_type for time mixer '{config.model_type}'. Allowed: {', '.join(allowed)}"
                 )
 
         return BiXLSTM(

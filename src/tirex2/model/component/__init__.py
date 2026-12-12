@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0; see LICENSE for details.
 
 from .attention_block import AttentionBlock, AttentionLayer
+from .bi_fla import BiFLA
 from .bi_xlstm import BiXLSTM
 from .feedforward import MLP
 from .mlstm_block import mLSTMLayer, mLSTMLayerConfig
@@ -21,6 +22,7 @@ from .variate_mixing_block import (
 __all__ = [
     "AttentionBlock",
     "AttentionLayer",
+    "BiFLA",
     "BiXLSTM",
     "sLSTMLayerConfig",
     "sLSTMLayer",

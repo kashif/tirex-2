@@ -9,6 +9,7 @@ from typing import Any, Literal
 import torch
 from torch import nn
 
+from .component.bi_fla import BiFLA
 from .component.mlstm_block import mLSTMLayer
 from .component.norm import RMSNorm
 from .component.patch_tokenizer import Tokenizer
@@ -355,6 +356,7 @@ class TiRex2(nn.Module):
             and not self.training
             and not torch.is_grad_enabled()
             and not any(block.variate_mixer.attn.use_flex_attention for block in self.stack)
+            and not any(isinstance(block.time_mixer, BiFLA) for block in self.stack)
         )
 
     def _apply(self, fn, *args, **kwargs):
