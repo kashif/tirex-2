@@ -97,3 +97,47 @@ def test_bifla_forward_backward_and_native_forecast(tmp_path, model_type):
     fc = loaded.forecast([ts], prediction_length=32, output_type="torch")[0]
     assert fc.shape == (2, 3, 32)
     assert torch.isfinite(fc).all()
+
+
+@pytest.mark.parametrize("case", ["uniform_mv", "uniform_cov", "uniform_varied_cov", "ragged", "interleaved"])
+def test_group_attention_plan_matches_dense_reference(case: str):
+    """Precomputed GroupAttentionPlan must match TiRex-2's dense group attention across all layouts."""
+    from tirex2.model.component.attention_block import AttentionBlock, build_group_attention_plan
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(42)
+    block = AttentionBlock(input_dim=64, n_heads=4, dropout=0.0, act_fn=torch.nn.SiLU(), use_qk_norm=True).to(device).eval()
+
+    if case == "uniform_mv":
+        gv = torch.arange(6, device=device).repeat_interleave(4)
+        tm = torch.ones(24, dtype=torch.bool, device=device)
+    elif case == "uniform_cov":
+        gv = torch.arange(6, device=device).repeat_interleave(4)
+        tm = torch.tensor([True, True, False, False], device=device).repeat(6)
+    elif case == "uniform_varied_cov":
+        gv = torch.arange(4, device=device).repeat_interleave(4)
+        tm = torch.tensor(
+            [True, True, True, False, True, False, False, False, True, True, False, False, True, True, True, True],
+            device=device,
+        )
+    elif case == "ragged":
+        gv = torch.tensor([0, 0, 0, 1, 2, 2, 3, 3, 3, 3, 3], device=device)
+        tm = torch.tensor([True, True, False, True, True, False, True, True, True, False, False], device=device)
+    else:  # interleaved
+        gv = torch.tensor([0, 1, 0, 1, 0, 1], device=device)
+        tm = torch.tensor([True, True, False, True, True, False], device=device)
+
+    x = torch.randn(8, gv.numel(), 64, device=device)
+    _, inv, counts = torch.unique(gv, return_inverse=True, return_counts=True)
+    attn_idx = torch.where(counts[inv] > 1)[0]
+    plan = build_group_attention_plan(gv, tm, attn_idx, use_flex_attention=False)
+
+    with torch.no_grad():
+        out_ref = block(x, group_vector=gv, target_mask=tm, attention_idx=attn_idx, attn_plan=None)
+        out_opt = block(x, group_vector=gv, target_mask=tm, attention_idx=attn_idx, attn_plan=plan)
+
+    assert torch.allclose(out_opt, out_ref, atol=1e-5, rtol=1e-4)
+    if case.startswith("uniform"):
+        assert plan is not None and plan.num_groups is not None and plan.group_size is not None
+    else:
+        assert plan is not None and plan.num_groups is None and plan.dense_mask is not None

@@ -1,6 +1,7 @@
 # Copyright (c) NXAI GmbH.
 # Licensed under the Apache License, Version 2.0; see LICENSE for details.
 
+from dataclasses import dataclass
 import math
 import warnings
 from typing import Any
@@ -10,7 +11,7 @@ from torch.nn import functional as F
 
 from .feedforward import MLP
 
-FLEX_MASK_BLOCK_SIZE = 128
+FLEX_MASK_BLOCK_SIZE = 32
 FLEX_KERNEL_BLOCK_SIZE = 32
 
 create_block_mask = None
@@ -64,6 +65,111 @@ def _require_flex_attention() -> None:
 def norm(x: torch.Tensor) -> torch.Tensor:
     """Apply RMS normalization over last dimension."""
     return F.rms_norm(x, (x.size(-1),))
+
+
+@dataclass
+class GroupAttentionPlan:
+    """Precomputed cross-variate attention plan reused across all blocks in a forward pass.
+
+    For contiguous equal-size variate groups (e.g. batched multivariate training and
+    uniform-variate inference), cross-variate attention reshapes ``[T, B_g * V_g, D]``
+    directly into ``[T * B_g, H, V_g, D_head]``, eliminating ``O((B_g * V_g)^2)`` wasted
+    off-diagonal compute and per-block mask construction. For ragged or non-contiguous
+    groups, the FlexAttention ``BlockMask`` (with ``BLOCK_SIZE=32``) or dense mask is
+    materialized once per forward pass and shared across every block.
+    """
+
+    num_groups: int | None = None
+    group_size: int | None = None
+    uniform_mask: torch.Tensor | None = None
+    uniform_mask_per_group: bool = False
+    dense_mask: torch.Tensor | None = None
+    block_mask: Any | None = None
+
+
+def build_group_block_mask(
+    group_vector: torch.Tensor,
+    target_mask: torch.Tensor,
+    seq_len: int,
+):
+    """Build a block-sparse FlexAttention mask matching TiRex-2's group/covariate mask."""
+    _require_flex_attention()
+    assert create_block_mask is not None
+
+    group_vector = group_vector.squeeze(-1) if group_vector.ndim == 2 else group_vector
+    target_mask = target_mask.squeeze(-1) if target_mask.ndim == 2 else target_mask
+    target_mask = target_mask.to(torch.bool)
+
+    def mask_mod(b, h, q_idx, kv_idx):
+        same_group = group_vector[q_idx] == group_vector[kv_idx]
+        covariate_to_target = (~target_mask[q_idx]) & target_mask[kv_idx]
+        return same_group & ~covariate_to_target
+
+    return create_block_mask(
+        mask_mod,
+        B=None,
+        H=None,
+        Q_LEN=seq_len,
+        KV_LEN=seq_len,
+        device=group_vector.device,
+        BLOCK_SIZE=FLEX_MASK_BLOCK_SIZE,
+    )
+
+
+def build_group_attention_plan(
+    group_vector: torch.Tensor | None,
+    target_mask: torch.Tensor | None,
+    attention_idx: torch.Tensor | None,
+    *,
+    use_flex_attention: bool = False,
+) -> GroupAttentionPlan | None:
+    """Build a reusable cross-variate attention plan once per forward pass."""
+    if group_vector is None or target_mask is None:
+        return None
+    gv = group_vector.flatten()
+    tm = target_mask.flatten().to(torch.bool)
+    if attention_idx is not None:
+        if attention_idx.numel() == 0:
+            return None
+        gv = gv[attention_idx]
+        tm = tm[attention_idx]
+
+    seq_len = int(gv.numel())
+    if seq_len == 0:
+        return None
+
+    uniq_consec, counts = torch.unique_consecutive(gv, return_counts=True)
+    # Uniform contiguous groups iff no group ID repeats non-consecutively and all counts match
+    if uniq_consec.numel() == torch.unique(uniq_consec).numel() and bool((counts == counts[0]).all()):
+        num_groups = int(uniq_consec.numel())
+        group_size = int(counts[0].item())
+        tm_2d = tm.view(num_groups, group_size)
+        if bool(tm_2d.all()):
+            return GroupAttentionPlan(num_groups=num_groups, group_size=group_size, uniform_mask=None)
+        if bool((tm_2d == tm_2d[:1]).all()):
+            row_tm = tm_2d[0]
+            cov_to_tgt = (~row_tm.unsqueeze(1)) & row_tm.unsqueeze(0)
+            return GroupAttentionPlan(
+                num_groups=num_groups,
+                group_size=group_size,
+                uniform_mask=(~cov_to_tgt)[None, None],
+                uniform_mask_per_group=False,
+            )
+        cov_to_tgt = (~tm_2d.unsqueeze(2)) & tm_2d.unsqueeze(1)
+        return GroupAttentionPlan(
+            num_groups=num_groups,
+            group_size=group_size,
+            uniform_mask=(~cov_to_tgt)[:, None, :, :],
+            uniform_mask_per_group=True,
+        )
+
+    if use_flex_attention:
+        return GroupAttentionPlan(block_mask=build_group_block_mask(gv, tm, seq_len))
+
+    mask = gv.unsqueeze(0) == gv.unsqueeze(1)
+    cov_to_tgt = (~tm.unsqueeze(1)) & tm.unsqueeze(0)
+    mask = (mask & ~cov_to_tgt)[None, None, ...]
+    return GroupAttentionPlan(dense_mask=mask)
 
 
 class AttentionLayer(torch.nn.Module):
@@ -139,27 +245,7 @@ class AttentionLayer(torch.nn.Module):
         seq_len: int,
     ):
         """Build the block-sparse FlexAttention mask matching the dense group mask."""
-        _require_flex_attention()
-        assert create_block_mask is not None
-
-        group_vector = group_vector.squeeze(-1) if group_vector.ndim == 2 else group_vector
-        target_mask = target_mask.squeeze(-1) if target_mask.ndim == 2 else target_mask
-        target_mask = target_mask.to(torch.bool)
-
-        def mask_mod(b, h, q_idx, kv_idx):
-            same_group = group_vector[q_idx] == group_vector[kv_idx]
-            covariate_to_target = (~target_mask[q_idx]) & target_mask[kv_idx]
-            return same_group & ~covariate_to_target
-
-        return create_block_mask(
-            mask_mod,
-            B=None,
-            H=None,
-            Q_LEN=seq_len,
-            KV_LEN=seq_len,
-            device=group_vector.device,
-            BLOCK_SIZE=FLEX_MASK_BLOCK_SIZE,
-        )
+        return build_group_block_mask(group_vector, target_mask, seq_len)
 
     def forward(
         self,
@@ -167,6 +253,7 @@ class AttentionLayer(torch.nn.Module):
         group_vector: torch.Tensor | None = None,
         target_mask: torch.Tensor | None = None,
         state: Any | None = None,
+        attn_plan: GroupAttentionPlan | None = None,
     ) -> torch.Tensor:
         """
         Compute attention with an optional group mask.
@@ -190,7 +277,32 @@ class AttentionLayer(torch.nn.Module):
         torch.Tensor
             The attention-transformed tokens of shape `[B, L, D]`.
         """
-        _, L, _ = x.shape
+        T, L, _ = x.shape
+
+        qk_norm = norm if self.use_qk_norm else (lambda t: t)
+
+        # Fast path: uniform contiguous groups -> batched [T * B_g, H, V_g, D_head] SDPA
+        if attn_plan is not None and attn_plan.num_groups is not None and attn_plan.group_size is not None:
+            B_g = attn_plan.num_groups
+            V_g = attn_plan.group_size
+            Q = qk_norm(self.WQ(x).reshape(T * B_g, V_g, self.n_heads, self.kv_proj_dim).transpose(1, 2))
+            K = qk_norm(self.WK(x).reshape(T * B_g, V_g, self.n_heads, self.kv_proj_dim).transpose(1, 2))
+            V = self.WV(x).reshape(T * B_g, V_g, self.n_heads, self.kv_proj_dim).transpose(1, 2)
+            mask_b = attn_plan.uniform_mask
+            if mask_b is not None and attn_plan.uniform_mask_per_group:
+                mask_b = mask_b.unsqueeze(0).expand(T, B_g, 1, V_g, V_g).reshape(T * B_g, 1, V_g, V_g)
+            attention_out = torch.nn.functional.scaled_dot_product_attention(
+                Q,
+                K,
+                V,
+                attn_mask=mask_b,
+                dropout_p=self.dropout if self.training else 0.0,
+                scale=self.scale,
+            )
+            packed_attention = attention_out.transpose(1, 2).reshape(T, L, self.n_heads * self.kv_proj_dim)
+            x_trans = self.WO(packed_attention)
+            x_trans = torch.nn.functional.dropout(x_trans, self.dropout, training=self.training)
+            return x_trans
 
         def unpack(x):
             """Reshape from (B, L, D) to multi-head format (B, H, L, D_head)."""
@@ -200,15 +312,22 @@ class AttentionLayer(torch.nn.Module):
             """Reshape from multi-head format (B, H, L, D_head) to (B, L, D)."""
             return x.permute(0, 2, 1, 3).reshape(x.shape[0], L, self.n_heads * self.kv_proj_dim)
 
-        qk_norm = norm if self.use_qk_norm else (lambda t: t)
         Q = qk_norm(unpack(self.WQ(x)))  # [B, L, D_in] -> [B, L, D_embed] -> [B, H, L, D_head]
         K = qk_norm(unpack(self.WK(x)))  # [B, L, D_in] -> [B, L, D_embed] -> [B, H, L, D_head]
         V = unpack(self.WV(x))  # [B, L, D_in] -> [B, L, D_embed] -> [B, H, L, D_head]
 
         mask = None
         block_mask = None
+        if attn_plan is not None and (
+            (self.use_flex_attention and attn_plan.block_mask is not None)
+            or (not self.use_flex_attention and attn_plan.dense_mask is not None)
+        ):
+            if self.use_flex_attention:
+                block_mask = attn_plan.block_mask
+            else:
+                mask = attn_plan.dense_mask
         # create mask, allow attention only between elements with the same group id
-        if group_vector is not None:
+        elif group_vector is not None:
             if group_vector.shape[0] != L:
                 raise RuntimeError(
                     f"Group mask length has to be the same as first dimension of x, "
@@ -330,6 +449,7 @@ class AttentionBlock(torch.nn.Module):
         group_vector: torch.Tensor | None = None,
         target_mask: torch.Tensor | None = None,
         attention_idx: torch.Tensor | None = None,
+        attn_plan: GroupAttentionPlan | None = None,
         **kwargs,
     ) -> torch.Tensor:
         """Forward pass through attention and FFN with residual connections.
@@ -342,6 +462,8 @@ class AttentionBlock(torch.nn.Module):
             Optional group ids for group-wise attention masking
         attention_idx : torch.Tensor or None, optional
             Variates in non-singleton groups (see ``variate_indices``), derived when omitted.
+        attn_plan : GroupAttentionPlan or None, optional
+            Precomputed group attention plan shared across blocks.
         *args
             Unused positional arguments for interface compatibility
         **kwargs
@@ -353,6 +475,7 @@ class AttentionBlock(torch.nn.Module):
             Output tensor of shape [B, L, D].
         """
         x_in = x
+        need_scatter = False
 
         if group_vector is not None:
             if attention_idx is None:
@@ -361,10 +484,12 @@ class AttentionBlock(torch.nn.Module):
                 attention_idx = torch.where(counts[inverse] > 1)[0]
             if attention_idx.numel() == 0:
                 return x_in  # batch is entirely singleton groups -> block is a no-op
-            x = x[:, attention_idx, :]
-            group_vector = group_vector[attention_idx]
-            if target_mask is not None:
-                target_mask = target_mask[attention_idx]
+            if attention_idx.numel() < x.shape[1]:
+                need_scatter = True
+                x = x[:, attention_idx, :]
+                group_vector = group_vector[attention_idx]
+                if target_mask is not None:
+                    target_mask = target_mask[attention_idx]
 
             assert x.shape[1] == group_vector.shape[0], (
                 f"gather shape mismatch: x={x.shape[1]}, gv={group_vector.shape[0]}"
@@ -374,13 +499,18 @@ class AttentionBlock(torch.nn.Module):
                     f"target_mask not sliced consistently: tm={target_mask.shape[0]}, x={x.shape[1]}"
                 )
 
-        x_attn = self.attn(self.norm_attn(x), group_vector=group_vector, target_mask=target_mask)
+        x_attn = self.attn(
+            self.norm_attn(x),
+            group_vector=group_vector,
+            target_mask=target_mask,
+            attn_plan=attn_plan,
+        )
         x = x + x_attn
 
         x_ffn = self.ffn(self.norm_ffn(x))
         x = x + x_ffn
-        # Scatter non-singleton outputs back into the full-L tensor
-        if group_vector is not None:
+        # Scatter non-singleton outputs back into the full-L tensor when subsetted
+        if need_scatter:
             out = x_in.clone()
             out[:, attention_idx, :] = x
             assert out.shape == x_in.shape

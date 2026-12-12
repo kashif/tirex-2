@@ -9,6 +9,7 @@ from typing import Any, Literal
 import torch
 from torch import nn
 
+from .component.attention_block import build_group_attention_plan
 from .component.bi_fla import BiFLA
 from .component.mlstm_block import mLSTMLayer
 from .component.norm import RMSNorm
@@ -276,6 +277,10 @@ class TiRex2(nn.Module):
         # without known covariates no variate goes through the reverse cell
         known_covariate_mask = torch.zeros_like(target_mask)
         indices = variate_indices(group_vector, target_mask, known_covariate_mask)
+        use_flex = any(block.variate_mixer.attn.use_flex_attention for block in self.stack)
+        attn_plan = build_group_attention_plan(
+            group_vector, target_mask, indices[1], use_flex_attention=use_flex
+        )
         if states is None:
             states = [None] * len(self.stack)
 
@@ -295,6 +300,7 @@ class TiRex2(nn.Module):
                 known_covariate_mask=known_covariate_mask,
                 state={"time_mixer": cell_state},
                 indices=indices,
+                attn_plan=attn_plan,
             )
             cell_state = block_state["time_mixer"]
             new_states.append(tuple(cell_state) if is_mlstm else (cell_state,))
@@ -303,13 +309,17 @@ class TiRex2(nn.Module):
     def _build_stack_fn(self, group_vector, target_mask, known_covariate_mask):
         """The stack as a function of the tokens; the mask indices are computed here, outside any CUDA graph."""
         indices = variate_indices(group_vector, target_mask, known_covariate_mask)
-        return lambda x: self._stack(x, group_vector, target_mask, known_covariate_mask, indices)
+        use_flex = any(block.variate_mixer.attn.use_flex_attention for block in self.stack)
+        attn_plan = build_group_attention_plan(
+            group_vector, target_mask, indices[1], use_flex_attention=use_flex
+        )
+        return lambda x: self._stack(x, group_vector, target_mask, known_covariate_mask, indices, attn_plan)
 
-    def _stack(self, x, group_vector, target_mask, known_covariate_mask, indices):
+    def _stack(self, x, group_vector, target_mask, known_covariate_mask, indices, attn_plan=None):
         """Block stack and output layer."""
         # forward through actual mLSTM/sLSTM layers, we select only the output of the last layer;
         # hidden representations are not relevant for forecasting
-        for x in self._forward_layerwise(x, group_vector, target_mask, known_covariate_mask, indices):
+        for x in self._forward_layerwise(x, group_vector, target_mask, known_covariate_mask, indices, attn_plan):
             pass
         return self._output_layer(x)
 
@@ -364,7 +374,7 @@ class TiRex2(nn.Module):
         self._cuda_graphs = None
         return super()._apply(fn, *args, **kwargs)
 
-    def _forward_layerwise(self, x, group_vector, target_mask, known_covariate_mask, indices=None):
+    def _forward_layerwise(self, x, group_vector, target_mask, known_covariate_mask, indices=None, attn_plan=None):
         # Run the input through the stack.
         state = {i: None for i in range(len(self.stack))}
         for i, block in enumerate(self.stack):  # type: ignore[reportArgumentType]
@@ -376,6 +386,7 @@ class TiRex2(nn.Module):
                 known_covariate_mask=known_covariate_mask,
                 state=block_state,
                 indices=indices,
+                attn_plan=attn_plan,
             )
 
             if block_state is None:

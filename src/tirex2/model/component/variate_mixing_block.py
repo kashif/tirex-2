@@ -7,7 +7,7 @@ from typing import Any, Literal
 import torch
 from torch import nn
 
-from .attention_block import AttentionBlock
+from .attention_block import AttentionBlock, GroupAttentionPlan
 from .bi_fla import FLA_MODEL_TYPES, BiFLA
 from .bi_xlstm import BiXLSTM
 
@@ -143,6 +143,7 @@ class MultivariateBlock(nn.Module):
         state: dict | None = None,
         *,
         indices: tuple | None = None,
+        attn_plan: GroupAttentionPlan | None = None,
         return_svd: bool = False,
     ) -> tuple[torch.Tensor, dict[str, Any]] | tuple[torch.Tensor, dict[str, Any], dict[str, torch.Tensor]]:
         """Forward pass with three-stage mixing.
@@ -192,7 +193,11 @@ class MultivariateBlock(nn.Module):
 
         variate_output, _ = _unwrap_output(
             self.variate_mixer(
-                x_variate, group_vector=group_vector, target_mask=target_mask, attention_idx=attention_idx
+                x_variate,
+                group_vector=group_vector,
+                target_mask=target_mask,
+                attention_idx=attention_idx,
+                attn_plan=attn_plan,
             )
         )
 
