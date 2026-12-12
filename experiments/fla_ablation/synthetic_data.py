@@ -40,6 +40,7 @@ for _p in (
 
 DEFAULT_RICH_POOL = REFERENCES_ROOT / "sw-tsfm" / "experiments" / "data" / "rich_synthetic_2096_large"
 DEFAULT_ENRICH_DIR = PROJECT_ROOT / "data_cache" / "pools"
+DEFAULT_REAL_DIR = PROJECT_ROOT / "data_cache" / "real_pretrain_v1"
 
 SOURCES: tuple[str, ...] = (
     "kernelsynth",
@@ -374,16 +375,174 @@ def _batch_spec(
     seed: int,
     index: int,
     source_weights: tuple[float, ...],
+    real_prob: float = 0.0,
 ) -> tuple[str, tuple[str, int, int, int], int]:
     rng = np.random.default_rng(np.random.SeedSequence([seed, index]))
-    sw = np.asarray(source_weights, dtype=np.float64)
-    sw = sw / sw.sum()
-    source = str(rng.choice(SOURCES, p=sw))
+    if real_prob > 0.0 and float(rng.random()) < real_prob:
+        source = "real_mix"
+    else:
+        sw = np.asarray(source_weights, dtype=np.float64)
+        sw = sw / sw.sum()
+        source = str(rng.choice(SOURCES, p=sw))
     pw = np.asarray([p[4] for p in PROFILES], dtype=np.float64)
     pw = pw / pw.sum()
     p_idx = int(rng.choice(len(PROFILES), p=pw))
     p = PROFILES[p_idx]
     return source, (p[0], p[1], p[2], p[3]), int(rng.integers(2**31))
+
+
+_REAL_CACHE: dict[str, dict[str, np.ndarray]] = {}
+
+
+def _load_real_pools(real_data_dir: str) -> dict[str, np.ndarray]:
+    if real_data_dir in _REAL_CACHE:
+        return _REAL_CACHE[real_data_dir]
+    root = Path(real_data_dir)
+    pools: dict[str, np.ndarray] = {}
+    for key, fname in [
+        ("gifteval_uni", "gifteval_uni.npy"),
+        ("gifteval_mv", "gifteval_mv.npy"),
+        ("chronos_uni", "chronos_uni.npy"),
+        ("quito_mv", "quito_mv.npy"),
+    ]:
+        p = root / fname
+        if p.exists():
+            arr = np.load(p, mmap_mode="r")
+            if arr.shape[0] > 0:
+                pools[key] = arr
+    fr_path = root / "freshretail_cov.npz"
+    if fr_path.exists():
+        z = np.load(fr_path)
+        for k in z.files:
+            if z[k].shape[0] > 0:
+                pools[f"fr_{k}"] = z[k]
+    if not pools:
+        raise FileNotFoundError(f"No real pretrain pools found under {root}")
+    _REAL_CACHE[real_data_dir] = pools
+    return pools
+
+
+def _maybe_truncate_context(arr: np.ndarray, context: int, rng: np.random.Generator, prob: float = 0.25) -> np.ndarray:
+    """Randomly left-NaN-mask context for a subset of batch elements to simulate short real series."""
+    if rng.random() >= prob:
+        return arr
+    out = arr.copy()
+    B = out.shape[0]
+    for b in range(B):
+        if rng.random() < 0.5:
+            keep = int(rng.integers(64, max(65, context // 2)))
+            out[b, :, : context - keep] = np.nan
+    return out
+
+
+def _generate_real_batch(
+    real_data_dir: str,
+    profile: tuple[str, int, int, int],
+    batch_size: int,
+    context: int,
+    horizon: int,
+    rng: np.random.Generator,
+) -> dict[str, np.ndarray | str]:
+    """Sample a multi-profile real batch from the de-leaked real pretraining cache."""
+    pools = _load_real_pools(real_data_dir)
+    profile_name, _, _, _ = profile
+    length = context + horizon
+
+    def _fit_len(x: np.ndarray) -> np.ndarray:
+        if x.shape[-1] == length:
+            return x.astype(np.float32, copy=True)
+        if x.shape[-1] > length:
+            return x[..., -length:].astype(np.float32, copy=True)
+        out = np.full(x.shape[:-1] + (length,), np.nan, dtype=np.float32)
+        out[..., -x.shape[-1] :] = x
+        return out
+
+    if profile_name == "univariate":
+        choices = []
+        weights = []
+        for k, w in [("gifteval_uni", 0.45), ("chronos_uni", 0.35), ("quito_mv", 0.10), ("fr_uni_target", 0.10)]:
+            if k in pools:
+                choices.append(k)
+                weights.append(w)
+        weights_arr = np.asarray(weights, dtype=np.float64)
+        weights_arr /= weights_arr.sum()
+        pick = str(choices[int(rng.choice(len(choices), p=weights_arr))])
+        src = pools[pick]
+        idx = rng.integers(0, src.shape[0], size=batch_size)
+        raw = np.asarray(src[idx], dtype=np.float32)
+        if pick == "quito_mv":
+            ch = rng.integers(0, raw.shape[1], size=batch_size)
+            raw = raw[np.arange(batch_size), ch, :][:, None, :]
+        elif raw.ndim == 2:
+            raw = raw[:, None, :]
+        target = _maybe_truncate_context(_fit_len(raw), context, rng, prob=0.25)
+        past = np.zeros((batch_size, 0, length), dtype=np.float32)
+        future = np.zeros((batch_size, 0, length), dtype=np.float32)
+        src_tag = f"real_{pick}"
+
+    elif profile_name == "univariate_covariates":
+        use_fr = ("fr_uni_target" in pools) and (rng.random() < 0.65 or ("gifteval_mv" not in pools and "quito_mv" not in pools))
+        if use_fr:
+            src_t = pools["fr_uni_target"]
+            idx = rng.integers(0, src_t.shape[0], size=batch_size)
+            target = _fit_len(np.asarray(src_t[idx], dtype=np.float32))
+            past = _fit_len(np.asarray(pools["fr_uni_past_cov"][idx], dtype=np.float32))
+            future = _fit_len(np.asarray(pools["fr_uni_fut_cov"][idx], dtype=np.float32))
+            src_tag = "real_freshretail_unicov"
+        else:
+            pick = "quito_mv" if ("quito_mv" in pools and (rng.random() < 0.5 or "gifteval_mv" not in pools)) else "gifteval_mv"
+            src = pools[pick]
+            idx = rng.integers(0, src.shape[0], size=batch_size)
+            raw = _fit_len(np.asarray(src[idx], dtype=np.float32))
+            perm = rng.permutation(raw.shape[1])
+            raw = raw[:, perm, :]
+            target = raw[:, :1, :]
+            past = raw[:, 1:2, :]
+            future = raw[:, 2:4, :]
+            src_tag = f"real_{pick}_unicov"
+
+    elif profile_name == "multivariate":
+        choices = [k for k in ("gifteval_mv", "quito_mv") if k in pools]
+        pick = str(choices[int(rng.integers(0, len(choices)))])
+        src = pools[pick]
+        idx = rng.integers(0, src.shape[0], size=batch_size)
+        raw = _fit_len(np.asarray(src[idx], dtype=np.float32))
+        perm = rng.permutation(raw.shape[1])
+        target = _maybe_truncate_context(raw[:, perm, :], context, rng, prob=0.15)
+        past = np.zeros((batch_size, 0, length), dtype=np.float32)
+        future = np.zeros((batch_size, 0, length), dtype=np.float32)
+        src_tag = f"real_{pick}"
+
+    else:  # multivariate_covariates
+        use_fr = ("fr_mv_target" in pools) and (rng.random() < 0.65 or ("quito_mv" not in pools and "gifteval_mv" not in pools))
+        if use_fr:
+            src_t = pools["fr_mv_target"]
+            idx = rng.integers(0, src_t.shape[0], size=batch_size)
+            target = _fit_len(np.asarray(src_t[idx], dtype=np.float32))
+            past = np.zeros((batch_size, 0, length), dtype=np.float32)
+            future = _fit_len(np.asarray(pools["fr_mv_fut_cov"][idx], dtype=np.float32))
+            src_tag = "real_freshretail_mvcov"
+        else:
+            pick = "quito_mv" if "quito_mv" in pools else "gifteval_mv"
+            src = pools[pick]
+            idx = rng.integers(0, src.shape[0], size=batch_size)
+            raw = _fit_len(np.asarray(src[idx], dtype=np.float32))
+            perm = rng.permutation(raw.shape[1])
+            raw = raw[:, perm, :]
+            n_t = 3 if raw.shape[1] >= 5 else 2
+            target = raw[:, :n_t, :]
+            past = raw[:, n_t : n_t + 1, :]
+            future = raw[:, n_t + 1 :, :]
+            src_tag = f"real_{pick}_mvcov"
+
+    return {
+        "past_target": np.ascontiguousarray(target[..., :context], dtype=np.float32),
+        "future_target": np.ascontiguousarray(target[..., context : context + horizon], dtype=np.float32),
+        "past_covariates": np.ascontiguousarray(past[..., :context], dtype=np.float32),
+        "future_covariates": np.ascontiguousarray(future[..., :length], dtype=np.float32),
+        "source": src_tag,
+        "profile": profile_name,
+    }
 
 
 def generate_one_batch(
@@ -396,10 +555,16 @@ def generate_one_batch(
     horizon: int,
     seed: int,
     cauker_v2_examples_per_scm: int = 8,
+    real_data_dir: str | None = None,
 ) -> dict[str, np.ndarray | str]:
     profile_name, n_targets, n_past, n_future = profile
     length = context + horizon
     rng = np.random.default_rng(seed)
+
+    if source == "real_mix":
+        if not real_data_dir:
+            raise ValueError("real_mix requested but real_data_dir is None")
+        return _generate_real_batch(real_data_dir, profile, batch_size, context, horizon, rng)
 
     if source == "kernelsynth":
         pool = _load_rich_pool(pool_path)
@@ -450,6 +615,7 @@ def _worker_loop(
     stop: mp.Event,
     pool_path: str,
     enrich_dir: str,
+    real_data_dir: str | None = None,
 ) -> None:
     import os
 
@@ -467,7 +633,16 @@ def _worker_loop(
         index, source, profile, batch_size, context, horizon, seed, examples_per_scm = item
         try:
             batch = generate_one_batch(
-                pool_path, enrich_dir, source, profile, batch_size, context, horizon, seed, examples_per_scm
+                pool_path,
+                enrich_dir,
+                source,
+                profile,
+                batch_size,
+                context,
+                horizon,
+                seed,
+                examples_per_scm,
+                real_data_dir=real_data_dir,
             )
             results.put((index, batch, None))
         except Exception as exc:
@@ -491,6 +666,8 @@ class SyntheticMixtureLoader:
         cauker_v2_examples_per_scm: int = 8,
         pool_path: Path = DEFAULT_RICH_POOL,
         enrich_dir: Path = DEFAULT_ENRICH_DIR,
+        real_data_dir: Path | None = None,
+        real_prob: float = 0.0,
     ) -> None:
         self.context_len = context_len
         self.future_len = future_len
@@ -504,12 +681,14 @@ class SyntheticMixtureLoader:
         self.cauker_v2_examples_per_scm = cauker_v2_examples_per_scm
         self.pool_path = str(pool_path)
         self.enrich_dir = str(enrich_dir)
+        self.real_data_dir = str(real_data_dir) if real_data_dir is not None else None
+        self.real_prob = float(real_prob)
 
     def __iter__(self):
         if self.num_workers <= 0:
             idx = self.start_index
             while True:
-                source, profile, bseed = _batch_spec(self.seed, idx, self.source_weights)
+                source, profile, bseed = _batch_spec(self.seed, idx, self.source_weights, real_prob=self.real_prob)
                 raw = generate_one_batch(
                     self.pool_path,
                     self.enrich_dir,
@@ -520,6 +699,7 @@ class SyntheticMixtureLoader:
                     self.future_len,
                     bseed,
                     self.cauker_v2_examples_per_scm,
+                    real_data_dir=self.real_data_dir,
                 )
                 yield _dict_to_batch(raw, self.device)
                 idx += 1
@@ -532,7 +712,7 @@ class SyntheticMixtureLoader:
         workers = [
             ctx.Process(
                 target=_worker_loop,
-                args=(tasks, results, stop, self.pool_path, self.enrich_dir),
+                args=(tasks, results, stop, self.pool_path, self.enrich_dir, self.real_data_dir),
                 daemon=True,
             )
             for _ in range(self.num_workers)
@@ -545,7 +725,7 @@ class SyntheticMixtureLoader:
         pending: dict[int, dict] = {}
 
         def _submit(i: int) -> None:
-            source, profile, bseed = _batch_spec(self.seed, i, self.source_weights)
+            source, profile, bseed = _batch_spec(self.seed, i, self.source_weights, real_prob=self.real_prob)
             tasks.put(
                 (
                     i,

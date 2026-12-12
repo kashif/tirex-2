@@ -25,7 +25,16 @@ Pure synthetic multi-profile stream across all 4 TiRex-2 task profiles (`univari
 
 ## Results
 
-### 1. 60k Steps x `batch_size=32` (1.92M Fresh Synthetic Tasks)
+### 0. 55M Capacity Scale-Up (`D=512, 8 blocks, 8 heads`, 30k x `batch_size=32` = 960k Pure-Synthetic Tasks)
+
+| Backbone | Params (Total / Uni) | Train Speed | Syn Val (asinh ↓) | Cov Gain ↑ | GIFT-Short-5 CRPS ↓ / MASE ↓ | GIFT-Broad-30 WQL ↓ | vs Chronos-2 (Geomean ↓ / Wins) | fev-mini-6 SQL ↓ / MASE ↓ | TIME-6 CRPS ↓ / MASE ↓ | Speed (val/s ↑) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`kda`** (`KimiDeltaAttention`) | 57.8M / 32.6M | 2.0 step/s | **0.2515** | +2.64% | **0.1151** / **1.967** | **0.2326** | **1.201x (5/30)** | **0.6433** / **0.7827** | 0.2587 / 0.9316 | **455k (4.2x)** |
+| **`xlstm`** (native TiRex-2) | 53.6M / 28.4M | 2.1 step/s | 0.2641 | **+2.79%** | 0.1183 / 2.018 | 0.2391 | 1.236x (4/30) | 0.6696 / 0.8073 | **0.2563** / **0.9247** | 108k (1.0x) |
+
+*At 55M scale, `kda` widens its head-to-head lead over native `xlstm` across GIFT-Short-5, GIFT-Broad-30, and `fev-bench-mini` (-3.9% SQL) while matching training throughput and running 4.2x faster at inference. Despite seeing half as many tasks (960k vs 1.92M), 57.8M `kda` already sets a new best GIFT-Broad-30 mean WQL (`0.2326`).*
+
+### 1. 60k Steps x `batch_size=32` (1.92M Fresh Synthetic Tasks, 7.5M Scale)
 
 | Backbone | Params (Total / Uni) | Syn Val (asinh ↓) | Cov Gain ↑ | GIFT-Short-5 CRPS ↓ / MASE ↓ | GIFT-Broad-30 WQL ↓ | vs Chronos-2 (Geomean ↓ / Wins) | fev-mini-6 SQL ↓ / MASE ↓ | TIME-6 CRPS ↓ / MASE ↓ | Speed (val/s ↑) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |

@@ -277,6 +277,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--ablation-dir", type=Path, default=TIREX2_ROOT / "output" / "fla_ablation_5k")
     parser.add_argument("--backbones", nargs="+", default=BACKBONES)
+    parser.add_argument("--checkpoint-tag", default="best")
     parser.add_argument("--title-suffix", default="5,000 Pure-Synthetic Steps")
     args = parser.parse_args()
 
@@ -287,7 +288,7 @@ def main() -> None:
 
     models = {}
     for b in args.backbones:
-        fm = load_model(ablation_dir / b / "best", device=device.type, cuda_graphs=False)
+        fm = load_model(ablation_dir / b / args.checkpoint_tag, device=device.type, cuda_graphs=False)
         models[b] = fm.model.eval()
 
     plot_gift_grid(models, args.backbones, args.title_suffix, plot_dir / "gift_real_forecasts.png", device)

@@ -35,7 +35,7 @@ os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
 
 import numpy as np
 import torch
-from safetensors.torch import save_model
+from safetensors.torch import load_model as load_safetensors_model, save_model
 
 TIREX2_ROOT = Path(__file__).resolve().parents[2]
 if str(TIREX2_ROOT / "src") not in sys.path:
@@ -421,6 +421,12 @@ def train_backbone(
         device=device.type,
     )
     model = TiRex2(**cfg).to(device)
+    if args.init_from is not None:
+        init_ckpt = args.init_from / backbone / args.init_tag / "model.safetensors"
+        if not init_ckpt.exists():
+            raise FileNotFoundError(f"Warm-start checkpoint not found: {init_ckpt}")
+        load_safetensors_model(model, str(init_ckpt), device=str(device))
+        print(f"  -> Loaded warm-start weights from {init_ckpt}", flush=True)
     param_info = count_params(model)
     print(
         f"\n=== [{backbone}] total={param_info['total_params']/1e6:.2f}M "
@@ -450,6 +456,8 @@ def train_backbone(
             num_workers=args.num_workers,
             prefetch=args.prefetch,
             cauker_v2_examples_per_scm=args.cauker_v2_examples_per_scm,
+            real_data_dir=args.real_data_dir if args.real_prob > 0.0 else None,
+            real_prob=args.real_prob,
         )
         iterator = iter(loader)
     mask_rng = torch.Generator(device="cpu").manual_seed(args.seed + 20_000)
@@ -619,6 +627,10 @@ def main() -> None:
     parser.add_argument("--dense-weight", type=float, default=0.5)
     parser.add_argument("--block-mask-prob", type=float, default=0.5)
     parser.add_argument("--source-weights", nargs=6, type=float, default=list(DEFAULT_SOURCE_WEIGHTS))
+    parser.add_argument("--real-data-dir", type=Path, default=None, help="Optional de-leaked real pretraining cache dir.")
+    parser.add_argument("--real-prob", type=float, default=0.0, help="Fraction of batches sampled from real_data_dir (e.g. 0.5).")
+    parser.add_argument("--init-from", type=Path, default=None, help="Optional ablation dir to warm-start weights from (<dir>/<backbone>/<init-tag>/model.safetensors).")
+    parser.add_argument("--init-tag", type=str, default="best", help="Checkpoint tag under --init-from (default: best).")
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--prefetch", type=int, default=16)
     parser.add_argument("--preload-stream", action="store_true", help="Pre-materialize the exact shared training stream in RAM once for all backbones.")
