@@ -732,10 +732,7 @@ def main() -> None:
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print("Building held-out synthetic validation suite...", flush=True)
-    val_suite = build_validation_suite(
-        context_len=1024, future_len=64, batch_size=16, seed=args.seed + 999_001, batches_per_cell=2
-    )
+    val_suites: dict[tuple[int, int], list[dict[str, Any]]] = {}
 
     results: dict[str, Any] = {}
     out_path = args.ablation_dir / f"ablation_eval_{args.checkpoint_tag}.json"
@@ -753,6 +750,20 @@ def main() -> None:
         print(f"\n=== Evaluating [{backbone}] ({ckpt_dir}) ===", flush=True)
         fm = load_model(ckpt_dir, device=device.type, cuda_graphs=False)
         model = fm.model.eval()
+        shape_key = (int(model.context_len), int(model.future_len))
+        if shape_key not in val_suites:
+            print(
+                f"Building held-out synthetic validation suite (C={shape_key[0]}, H={shape_key[1]})...",
+                flush=True,
+            )
+            val_suites[shape_key] = build_validation_suite(
+                context_len=shape_key[0],
+                future_len=shape_key[1],
+                batch_size=16,
+                seed=args.seed + 999_001,
+                batches_per_cell=2,
+            )
+        val_suite = val_suites[shape_key]
 
         syn_val = evaluate_validation_suite(model, val_suite, device)
         cov_diag = covariate_sensitivity_diagnostic(model, val_suite, device)

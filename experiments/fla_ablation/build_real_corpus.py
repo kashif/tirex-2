@@ -137,14 +137,25 @@ GIFTEVAL_CLEAN_DATASETS: list[str] = [
     # Climate / health / web / finance / classic short series
     "oikolab_weather",
     "subseasonal",
+    "subseasonal_precip",
+    "era5_2016",
+    "era5_2017",
     "era5_2018",
+    "cmip6_2005",
     "cmip6_2010",
+    "largest_2019",
+    "largest_2020",
+    "largest_2021",
     "cdc_fluview_ilinet",
     "cdc_fluview_who_nrevss",
     "project_tycho",
     "extended_web_traffic_with_missing",
+    "kaggle_web_traffic_weekly",
     "wiki-rolling_nips",
     "bitcoin_with_missing",
+    "godaddy",
+    "vehicle_trips_with_missing",
+    "covid_mobility",
     "nn5_daily_with_missing",
     "nn5_weekly",
     "m1_monthly",
@@ -153,6 +164,7 @@ GIFTEVAL_CLEAN_DATASETS: list[str] = [
     "monash_m3_monthly",
     "monash_m3_quarterly",
     "monash_m3_yearly",
+    "monash_m3_other",
     "cif_2016_12",
     "sunspot_with_missing",
 ]
@@ -524,10 +536,9 @@ def build_freshretail_cov(
     max_mv: int = 10000,
     seed: int = 20261215,
 ) -> dict[str, Any]:
-    out_path = out_dir / "freshretail_cov.npz"
-    if out_path.exists():
-        z = np.load(out_path)
-        info = {k: list(z[k].shape) for k in z.files}
+    out_keys = ("uni_target", "uni_past_cov", "uni_fut_cov", "mv_target", "mv_fut_cov")
+    if all((out_dir / f"fr_{k}.npy").exists() for k in out_keys):
+        info = {k: list(np.load(out_dir / f"fr_{k}.npy", mmap_mode="r").shape) for k in out_keys}
         print(f"[FreshRetailNet-LT] cached: {info}", flush=True)
         return info
 
@@ -551,10 +562,18 @@ def build_freshretail_cov(
     df = pq.read_table(local, columns=cols).to_pandas()
     df = df.sort_values(["store_id", "product_id", "dt"], kind="mergesort")
 
-    # Group by (store_id, product_id) to reconstruct 24h-concatenated hourly series (~2160h = 90 days)
-    min_days = (total_len + 23) // 24  # 46 days -> 1104 hours
+    # FreshRetailNet-LT spans up to ~90 days (2160h); accept series with >= 75% of total_len and left-NaN-pad
+    min_hours = max(1088, int(total_len * 0.75))
+    min_days = (min_hours + 23) // 24
     uni_t, uni_p, uni_f = [], [], []
     by_store: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {}
+
+    def _pad_or_slice(arr: np.ndarray, start: int) -> np.ndarray:
+        if arr.shape[-1] >= total_len:
+            return arr[..., start : start + total_len]
+        out = np.full(arr.shape[:-1] + (total_len,), np.nan, dtype=np.float32)
+        out[..., -arr.shape[-1] :] = arr
+        return out
 
     grouped = df.groupby(["store_id", "product_id"], sort=False)
     keys = list(grouped.groups.keys())
@@ -567,11 +586,10 @@ def build_freshretail_cov(
         n_days = len(sub)
         if n_days < min_days:
             continue
-        sales = np.concatenate(sub["hours_sale"].to_list()).astype(np.float32)  # [24*n_days]
+        sales = np.concatenate(sub["hours_sale"].to_list()).astype(np.float32)
         stock = np.concatenate(sub["hours_stock_status"].to_list()).astype(np.float32)
-        if sales.shape[0] < total_len or np.nanstd(sales) < 1e-5:
+        if sales.shape[0] < min_hours or np.nanstd(sales) < 1e-5:
             continue
-        # Daily covariates repeated across 24 hours
         daily_cov = np.stack(
             [
                 sub["discount"].to_numpy(dtype=np.float32),
@@ -583,22 +601,21 @@ def build_freshretail_cov(
                 sub["avg_wind_level"].to_numpy(dtype=np.float32),
             ],
             axis=0,
-        )  # [7, n_days]
-        fut_cov = np.repeat(daily_cov, 24, axis=1)  # [7, 24*n_days]
+        )
+        fut_cov = np.repeat(daily_cov, 24, axis=1)
 
-        s = int(rng.integers(0, sales.shape[0] - total_len + 1))
+        s = int(rng.integers(0, sales.shape[0] - total_len + 1)) if sales.shape[0] > total_len else 0
         if len(uni_t) < max_uni:
-            w_t = sales[s : s + total_len]
-            if np.nanstd(w_t[:-64]) > 1e-5:
+            w_t = _pad_or_slice(sales, s)
+            if np.nanstd(w_t[:-128]) > 1e-5:
                 uni_t.append(w_t[None, :])
-                uni_p.append(stock[s : s + total_len][None, :])
-                uni_f.append(fut_cov[:, s : s + total_len])
+                uni_p.append(_pad_or_slice(stock, s)[None, :])
+                uni_f.append(_pad_or_slice(fut_cov, s))
 
-        # Keep up to 12 products per store for real store-level multivariate + shared weather/holiday covs
         st = int(store_id)
-        if len(by_store.get(st, [])) < 12 and sales.shape[0] >= total_len:
-            # Align by taking the tail `total_len` (same end date across products in store)
-            by_store.setdefault(st, []).append((sales[-total_len:], fut_cov[2:, -total_len:]))
+        if len(by_store.get(st, [])) < 12:
+            tail_s = max(0, sales.shape[0] - total_len)
+            by_store.setdefault(st, []).append((_pad_or_slice(sales, tail_s), _pad_or_slice(fut_cov[2:], tail_s)))
 
     mv_t, mv_f = [], []
     for st, items in by_store.items():
@@ -607,8 +624,8 @@ def build_freshretail_cov(
         n_draws = min(max(1, max_mv // max(1, len(by_store))), len(items) * 2)
         for _ in range(n_draws):
             picks = rng.choice(len(items), size=3, replace=False)
-            tgts = np.stack([items[p][0] for p in picks], axis=0)  # [3, L]
-            fc = items[picks[0]][1]  # [5, L] shared holiday + 4 weather covariates
+            tgts = np.stack([items[p][0] for p in picks], axis=0)
+            fc = items[picks[0]][1]
             mv_t.append(tgts)
             mv_f.append(fc)
             if len(mv_t) >= max_mv:
@@ -623,9 +640,10 @@ def build_freshretail_cov(
         "mv_target": np.asarray(mv_t, dtype=np.float32),
         "mv_fut_cov": np.asarray(mv_f, dtype=np.float32),
     }
-    np.savez(out_path, **arrays)
+    for k, v in arrays.items():
+        np.save(out_dir / f"fr_{k}.npy", v)
     info = {k: list(v.shape) for k, v in arrays.items()}
-    print(f"[FreshRetailNet-LT] saved: {info}", flush=True)
+    print(f"[FreshRetailNet-LT] saved mmap .npy: {info}", flush=True)
     return info
 
 

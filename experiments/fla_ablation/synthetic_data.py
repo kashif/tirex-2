@@ -72,7 +72,7 @@ class SyntheticBatch:
 
 
 _POOL_CACHE: dict[str, dict[str, np.ndarray]] = {}
-_ENRICH_CACHE: dict[str, list[np.ndarray]] = {}
+_ENRICH_CACHE: dict[tuple[str, str], list[np.ndarray]] = {}
 
 
 def _load_rich_pool(path: str) -> dict[str, np.ndarray]:
@@ -85,23 +85,22 @@ def _load_rich_pool(path: str) -> dict[str, np.ndarray]:
     return _POOL_CACHE[path]
 
 
-def _load_enrich_pools(enrich_dir: str) -> list[np.ndarray]:
-    if enrich_dir not in _ENRICH_CACHE:
+def _load_enrich_pools(enrich_dir: str, min_len: int = 2048) -> list[np.ndarray]:
+    tag = "L4096" if min_len > 2048 else "L2048"
+    key = (enrich_dir, tag)
+    if key not in _ENRICH_CACHE:
         loc = Path(enrich_dir)
         pools = []
-        for name in (
-            "enrich_intermittent_L2048.npy",
-            "enrich_bursty_L2048.npy",
-            "enrich_breaks_L2048.npy",
-            "enrich_waves_L2048.npy",
-        ):
-            p = loc / name
+        for stem in ("enrich_intermittent", "enrich_bursty", "enrich_breaks", "enrich_waves"):
+            p = loc / f"{stem}_{tag}.npy"
+            if not p.exists() and tag == "L4096":
+                p = loc / f"{stem}_L2048.npy"
             if p.exists():
                 pools.append(np.load(p, mmap_mode="r"))
         if not pools:
-            raise FileNotFoundError(f"No enrich_*_L2048.npy pools found in {loc}")
-        _ENRICH_CACHE[enrich_dir] = pools
-    return _ENRICH_CACHE[enrich_dir]
+            raise FileNotFoundError(f"No enrich_*_{tag}.npy pools found in {loc}")
+        _ENRICH_CACHE[key] = pools
+    return _ENRICH_CACHE[key]
 
 
 def _affine(values: np.ndarray, rng: np.random.Generator) -> np.ndarray:
@@ -133,7 +132,7 @@ def _random_crop(arr: np.ndarray, length: int, rng: np.random.Generator) -> np.n
         return np.asarray(arr, dtype=np.float32)
     if full_len < length:
         pad = length - full_len
-        return np.pad(arr, [(0, 0)] * (arr.ndim - 1) + [(pad, 0)], mode="edge").astype(np.float32)
+        return np.pad(arr, [(0, 0)] * (arr.ndim - 1) + [(pad, 0)], mode="reflect").astype(np.float32)
     start = int(rng.integers(0, full_len - length + 1))
     return np.asarray(arr[..., start : start + length], dtype=np.float32)
 
@@ -584,7 +583,7 @@ def generate_one_batch(
     elif source == "sarsim0":
         target, past, future = _sarsim0_task(batch_size, context, horizon, n_targets, n_past, n_future, seed)
     elif source == "enrich":
-        pools = _load_enrich_pools(enrich_dir)
+        pools = _load_enrich_pools(enrich_dir, min_len=length)
         target, past, future = _enrich_task(pools, batch_size, length, n_targets, n_past, n_future, rng)
     elif source == "reverso_tsi_spikes":
         target, past, future = _reverso_tsi_spikes_task(batch_size, length, n_targets, n_past, n_future, rng)
