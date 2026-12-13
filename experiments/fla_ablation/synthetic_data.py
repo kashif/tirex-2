@@ -404,6 +404,11 @@ def _load_real_pools(real_data_dir: str) -> dict[str, np.ndarray]:
         ("gifteval_mv", "gifteval_mv.npy"),
         ("chronos_uni", "chronos_uni.npy"),
         ("quito_mv", "quito_mv.npy"),
+        ("fr_uni_target", "fr_uni_target.npy"),
+        ("fr_uni_past_cov", "fr_uni_past_cov.npy"),
+        ("fr_uni_fut_cov", "fr_uni_fut_cov.npy"),
+        ("fr_mv_target", "fr_mv_target.npy"),
+        ("fr_mv_fut_cov", "fr_mv_fut_cov.npy"),
     ]:
         p = root / fname
         if p.exists():
@@ -411,7 +416,7 @@ def _load_real_pools(real_data_dir: str) -> dict[str, np.ndarray]:
             if arr.shape[0] > 0:
                 pools[key] = arr
     fr_path = root / "freshretail_cov.npz"
-    if fr_path.exists():
+    if "fr_uni_target" not in pools and fr_path.exists():
         z = np.load(fr_path)
         for k in z.files:
             if z[k].shape[0] > 0:

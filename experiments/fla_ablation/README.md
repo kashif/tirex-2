@@ -10,22 +10,49 @@ Everything else in TiRex-2 is held 100% identical:
 - ResidualBlock quantile output head & native next-patch alignment (`token i -> patch i+1`)
 - Native `config.json` + `model.safetensors` checkpoints directly loadable via `tirex2.load_model`
 
-All models below use the same 1/10th-scale TiRex-2 architecture (`D=256`, `num_blocks=4`, `num_heads=4`, `head_dim=64`, ~7.2-7.7M total / ~4.0-4.6M univariate active params) trained purely on synthetic data from scratch and evaluated zero-shot on real-world benchmarks (**GIFT-Eval**, **fev-bench-mini**, and **TIME**).
+We run controlled ablations at both 1/10th scale (`D=256`, `4 blocks`, `4 heads`, ~7.2-7.7M params) and near-full scale (`D=512`, `8 blocks`, `8 heads`, ~53.6-57.8M total / ~28.4-32.6M univariate active params) across pure-synthetic pretraining and Stage-2 de-leaked real+synthetic continued pretraining, evaluated zero-shot on **GIFT-Eval**, **fev-bench-mini**, and **TIME**.
 
-## Synthetic Pretraining Mixture
+## Pretraining Data Mixtures
 
-Pure synthetic multi-profile stream across all 4 TiRex-2 task profiles (`univariate 35%`, `univariate_covariates 20%`, `multivariate 25%`, `multivariate_covariates 20%`) from 6 generators (`synthetic_data.py`):
+### Stage-1: Pure Synthetic Mixture (`synthetic_data.py`)
+Multi-profile stream across all 4 TiRex-2 task profiles (`univariate 35%`, `univariate_covariates 20%`, `multivariate 25%`, `multivariate_covariates 20%`) from 6 generators:
 - `kernelsynth` (20%)
 - `cauker` (15%) & `cauker_v2` (25%)
 - `sarsim0` (20%)
 - `enrich` (10%, failure modes: intermittent, bursty, regime breaks, waves)
 - `reverso_tsi_spikes` (10%, spike trains & time-series interpolation)
 
+### Stage-2: 50% Strictly De-Leaked Real + 50% Synthetic (`build_real_corpus.py`)
+Inspired by [`h2oai/timeh2o-v1`](https://huggingface.co/h2oai/timeh2o-v1#training-data), explicitly excluding every GIFT-Eval, `fev-bench`, and `TIME` overlap (140,890 real windows packed into 2.2 GB of mmap `.npy` shards):
+- **`Salesforce/GiftEvalPretrain`**: 39,715 univariate + 19,134 4-variate windows (~55 clean domains)
+- **`hq-bench/quito-corpus`**: 30,000 native 5-variate windows (15k hourly + 15k minute)
+- **`autogluon/chronos_datasets`**: 23,652 univariate windows (18 clean datasets)
+- **`Dingdong-Inc/FreshRetailNet-LT`**: 20,000 real hourly retail series with past stockout + 7 known-future/weather covariates, plus 8,389 store-level 3-variate + 5 shared known-future covariate windows
+
 ---
 
 ## Results
 
-### 0. 55M Capacity Scale-Up (`D=512, 8 blocks, 8 heads`, 30k x `batch_size=32` = 960k Pure-Synthetic Tasks)
+### 0a. 55M Stage-2 Real + Synth (`D=512, 8L, 8H`, warm-started +30k x `B=32` = 1.92M cumulative tasks)
+
+| Backbone | Params (Total / Uni) | Syn Val (asinh ↓) | Cov Gain ↑ | GIFT-Short-5 CRPS ↓ / MASE ↓ | GIFT-Broad-30 WQL ↓ | vs 120M Chronos-2 (Geomean ↓ / Wins) | fev-mini-6 SQL ↓ / MASE ↓ | TIME-6 CRPS ↓ / MASE ↓ | Speed (val/s ↑) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`kda`** (`KimiDeltaAttention`) | 57.8M / 32.6M | **0.2444** | **+2.81%** | **0.1044** / 1.829 | 0.2237 | **1.136x** (5/30) | **0.6042** / **0.7286** | 0.2530 / 0.9184 | **510k (4.2x)** |
+| **`xlstm`** (native TiRex-2) | 53.6M / 28.4M | 0.2593 | +2.53% | 0.1049 / **1.806** | **0.2219** | 1.144x (**7/30**) | 0.6561 / 0.7863 | **0.2524** / **0.9124** | 122k (1.0x) |
+
+**Stage-1 (Pure Synth) -> Stage-2 (50/50 De-Leaked Real + Synth) Delta:**
+
+| Benchmark (Metric ↓) | `kda` 57.8M (`Stage-1 -> Stage-2`) | `xlstm` 53.6M (`Stage-1 -> Stage-2`) |
+| :--- | :---: | :---: |
+| **GIFT-Short-5** (CRPS) | `0.1151 ->` **`0.1044`** (-9.3%) | `0.1183 -> 0.1049` (-11.3%) |
+| **GIFT-Broad-30** (WQL mean) | `0.2326 -> 0.2237` (-3.8%) | `0.2391 ->` **`0.2219`** (-7.2%) |
+| **GIFT-30 vs Chronos-2** (Geomean) | `1.201x ->` **`1.136x`** | `1.236x -> 1.144x` |
+| **fev-bench-mini** (SQL, 6 MV+cov) | `0.6433 ->` **`0.6042`** (-6.1%) | `0.6696 -> 0.6561` (-2.0%) |
+| **TIME-6** (CRPS, 6 MV) | `0.2587 -> 0.2530` (-2.2%) | `0.2563 ->` **`0.2524`** (-1.5%) |
+
+*Adding 50% de-leaked real data drives a major jump across every benchmark (`us_births/M` CRPS `0.0249 -> 0.0150`, `solar/H` `0.395 -> 0.351`/`0.343`, GIFT-30 geomean vs 120M Chronos-2 down to `1.136x`). On multivariate + known-future covariates (`fev-bench-mini`), `kda` leads `xlstm` by `-7.9%` SQL (`0.6042` vs `0.6561`, including `-24%` on `epf_np`: `0.817` vs `1.080`) while matching univariate GIFT-Eval/TIME and running 4.2x faster at batched inference.*
+
+### 0b. 55M Stage-1 Pure Synthetic (`D=512, 8L, 8H`, 30k x `B=32` = 960k Pure-Synthetic Tasks)
 
 | Backbone | Params (Total / Uni) | Train Speed | Syn Val (asinh ↓) | Cov Gain ↑ | GIFT-Short-5 CRPS ↓ / MASE ↓ | GIFT-Broad-30 WQL ↓ | vs Chronos-2 (Geomean ↓ / Wins) | fev-mini-6 SQL ↓ / MASE ↓ | TIME-6 CRPS ↓ / MASE ↓ | Speed (val/s ↑) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -86,26 +113,44 @@ Pure synthetic multi-profile stream across all 4 TiRex-2 task profiles (`univari
 ## Reproducing
 
 ```bash
-# 60k steps x batch_size=32 (1.92M fresh synthetic tasks per model)
+# 1. Build strictly de-leaked real pretrain cache (timeh2o-v1 mix, ~2.2 GB mmap .npy)
+python experiments/fla_ablation/build_real_corpus.py \
+  --output-dir /home/kashif/Work/tsfm-autoresearch/data_cache/real_pretrain_v1
+
+# 2. 55M Stage-1 pure-synthetic pretraining (D=512, 8L, 8H, 30k x B=32)
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONUNBUFFERED=1 \
-TRITON_CACHE_DIR=$HOME/.triton/cache \
+TRITON_CACHE_DIR=$HOME/.triton/cache TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 \
 python experiments/fla_ablation/train_ablation.py \
-  --backbones xlstm gdn kda \
-  --output-dir output/fla_ablation_60k_b32 \
-  --steps 60000 --batch-size 32 \
-  --embedding-dim 256 --num-blocks 4 --num-heads 4 \
-  --lr 4e-4 --min-lr 1e-5 --warmup-steps 1000 \
-  --log-every 2000 --eval-every 6000 --save-milestones 30000 \
-  --skip-existing --num-workers 8 --prefetch 24 --seed 20261213
+  --backbones kda xlstm \
+  --output-dir output/fla_ablation_512_8L_30k_b32 \
+  --steps 30000 --batch-size 32 \
+  --embedding-dim 512 --num-blocks 8 --num-heads 8 --input-ff-dim 1024 \
+  --lr 3e-4 --min-lr 1e-5 --warmup-steps 1000 \
+  --log-every 500 --eval-every 3000 --save-milestones 15000 \
+  --skip-existing --num-workers 6 --prefetch 16 --seed 20261214
 
-# Real-world zero-shot evaluation (GIFT-Eval Short-5, GIFT-Eval Broad-30, fev-bench-mini, TIME)
+# 3. 55M Stage-2 real+synth continued pretraining (50/50 de-leaked real + synth)
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONUNBUFFERED=1 \
+TRITON_CACHE_DIR=$HOME/.triton/cache TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 \
+python experiments/fla_ablation/train_ablation.py \
+  --backbones kda xlstm \
+  --output-dir output/fla_ablation_512_8L_stage2_real \
+  --init-from output/fla_ablation_512_8L_30k_b32 --init-tag best \
+  --real-data-dir /home/kashif/Work/tsfm-autoresearch/data_cache/real_pretrain_v1 \
+  --real-prob 0.50 --steps 30000 --batch-size 32 \
+  --embedding-dim 512 --num-blocks 8 --num-heads 8 --input-ff-dim 1024 \
+  --lr 1.5e-4 --min-lr 1e-5 --warmup-steps 1000 \
+  --log-every 500 --eval-every 3000 --save-milestones 15000 \
+  --skip-existing --num-workers 6 --prefetch 16 --seed 20261215
+
+# 4. Real-world zero-shot evaluation (GIFT-Eval Short-5, GIFT-Eval Broad-30, fev-bench-mini, TIME)
 python experiments/fla_ablation/evaluate_ablation.py \
-  --ablation-dir output/fla_ablation_60k_b32 \
-  --backbones xlstm gdn kda --checkpoint-tag best --fev-tasks 6
+  --ablation-dir output/fla_ablation_512_8L_stage2_real \
+  --backbones kda xlstm --checkpoint-tag final --fev-tasks 6
 
-# Forecast plots
+# 5. Forecast plots
 python experiments/fla_ablation/plot_forecasts.py \
-  --ablation-dir output/fla_ablation_60k_b32 \
-  --backbones xlstm gdn kda \
-  --title-suffix "60k Steps x B=32 (1.92M Synthetic Tasks)"
+  --ablation-dir output/fla_ablation_512_8L_stage2_real \
+  --backbones xlstm kda --checkpoint-tag final \
+  --title-suffix "55M Stage-2 Real+Synth (50/50 De-Leaked, +30k x B=32)"
 ```
