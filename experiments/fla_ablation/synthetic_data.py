@@ -398,6 +398,45 @@ def _batch_spec(
 
 
 _REAL_CACHE: dict[str, dict[str, np.ndarray]] = {}
+_REAL_VALID_IDX: dict[tuple[str, str, int], np.ndarray] = {}
+
+
+def _valid_real_indices(real_data_dir: str, key: str, arr: np.ndarray, context: int, horizon: int) -> np.ndarray:
+    """Return indices of rows with >= 64 finite context steps and finite future targets."""
+    ck = (real_data_dir, key, context)
+    if ck in _REAL_VALID_IDX:
+        return _REAL_VALID_IDX[ck]
+    length = context + horizon
+    L = arr.shape[-1]
+    if L >= length:
+        ctx = arr[..., L - length : L - horizon]
+        fut = arr[..., L - horizon :]
+    else:
+        # Left-NaN-padded: only tail L entries are populated, last `horizon` go to future
+        n_ctx = max(0, L - horizon)
+        ctx = arr[..., :n_ctx]
+        fut = arr[..., n_ctx:]
+    if ctx.shape[-1] < 64:
+        valid = np.empty((0,), dtype=np.int64)
+    else:
+        ctx_fin = np.isfinite(ctx).sum(axis=-1)
+        fut_fin = np.isfinite(fut).sum(axis=-1)
+        if ctx_fin.ndim > 1:
+            ok = (ctx_fin.min(axis=-1) >= 64) & (fut_fin.min(axis=-1) >= 1)
+        else:
+            ok = (ctx_fin >= 64) & (fut_fin >= 1)
+        valid = np.flatnonzero(ok).astype(np.int64)
+    _REAL_VALID_IDX[ck] = valid
+    return valid
+
+
+def _sample_valid_indices(
+    real_data_dir: str, key: str, arr: np.ndarray, context: int, horizon: int, batch_size: int, rng: np.random.Generator
+) -> np.ndarray:
+    valid = _valid_real_indices(real_data_dir, key, arr, context, horizon)
+    if valid.size == 0:
+        return rng.integers(0, arr.shape[0], size=batch_size)
+    return valid[rng.integers(0, valid.size, size=batch_size)]
 
 
 def _load_real_pools(real_data_dir: str) -> dict[str, np.ndarray]:
@@ -479,7 +518,7 @@ def _generate_real_batch(
         weights_arr /= weights_arr.sum()
         pick = str(choices[int(rng.choice(len(choices), p=weights_arr))])
         src = pools[pick]
-        idx = rng.integers(0, src.shape[0], size=batch_size)
+        idx = _sample_valid_indices(real_data_dir, pick, src, context, horizon, batch_size, rng)
         raw = np.asarray(src[idx], dtype=np.float32)
         if pick == "quito_mv":
             ch = rng.integers(0, raw.shape[1], size=batch_size)
@@ -495,7 +534,7 @@ def _generate_real_batch(
         use_fr = ("fr_uni_target" in pools) and (rng.random() < 0.65 or ("gifteval_mv" not in pools and "quito_mv" not in pools))
         if use_fr:
             src_t = pools["fr_uni_target"]
-            idx = rng.integers(0, src_t.shape[0], size=batch_size)
+            idx = _sample_valid_indices(real_data_dir, "fr_uni_target", src_t, context, horizon, batch_size, rng)
             target = _fit_len(np.asarray(src_t[idx], dtype=np.float32))
             past = _fit_len(np.asarray(pools["fr_uni_past_cov"][idx], dtype=np.float32))
             future = _fit_len(np.asarray(pools["fr_uni_fut_cov"][idx], dtype=np.float32))
@@ -503,7 +542,7 @@ def _generate_real_batch(
         else:
             pick = "quito_mv" if ("quito_mv" in pools and (rng.random() < 0.5 or "gifteval_mv" not in pools)) else "gifteval_mv"
             src = pools[pick]
-            idx = rng.integers(0, src.shape[0], size=batch_size)
+            idx = _sample_valid_indices(real_data_dir, pick, src, context, horizon, batch_size, rng)
             raw = _fit_len(np.asarray(src[idx], dtype=np.float32))
             perm = rng.permutation(raw.shape[1])
             raw = raw[:, perm, :]
@@ -516,7 +555,7 @@ def _generate_real_batch(
         choices = [k for k in ("gifteval_mv", "quito_mv") if k in pools]
         pick = str(choices[int(rng.integers(0, len(choices)))])
         src = pools[pick]
-        idx = rng.integers(0, src.shape[0], size=batch_size)
+        idx = _sample_valid_indices(real_data_dir, pick, src, context, horizon, batch_size, rng)
         raw = _fit_len(np.asarray(src[idx], dtype=np.float32))
         perm = rng.permutation(raw.shape[1])
         target = _maybe_truncate_context(raw[:, perm, :], context, rng, prob=0.15)
@@ -528,7 +567,7 @@ def _generate_real_batch(
         use_fr = ("fr_mv_target" in pools) and (rng.random() < 0.65 or ("quito_mv" not in pools and "gifteval_mv" not in pools))
         if use_fr:
             src_t = pools["fr_mv_target"]
-            idx = rng.integers(0, src_t.shape[0], size=batch_size)
+            idx = _sample_valid_indices(real_data_dir, "fr_mv_target", src_t, context, horizon, batch_size, rng)
             target = _fit_len(np.asarray(src_t[idx], dtype=np.float32))
             past = np.zeros((batch_size, 0, length), dtype=np.float32)
             future = _fit_len(np.asarray(pools["fr_mv_fut_cov"][idx], dtype=np.float32))
@@ -536,7 +575,7 @@ def _generate_real_batch(
         else:
             pick = "quito_mv" if "quito_mv" in pools else "gifteval_mv"
             src = pools[pick]
-            idx = rng.integers(0, src.shape[0], size=batch_size)
+            idx = _sample_valid_indices(real_data_dir, pick, src, context, horizon, batch_size, rng)
             raw = _fit_len(np.asarray(src[idx], dtype=np.float32))
             perm = rng.permutation(raw.shape[1])
             raw = raw[:, perm, :]

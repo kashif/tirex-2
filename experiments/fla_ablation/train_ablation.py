@@ -272,14 +272,17 @@ def pack_tirex2_batch(
     return model_batch, y_full, target_mask
 
 
-def pinball_loss(pred: torch.Tensor, target: torch.Tensor, quantiles: torch.Tensor) -> torch.Tensor:
-    """Mean 2x pinball loss over finite entries.
+def pinball_loss(
+    pred: torch.Tensor, target: torch.Tensor, quantiles: torch.Tensor, max_abs_target: float = 20.0
+) -> torch.Tensor:
+    """Mean 2x pinball loss over finite, non-degenerate entries.
 
     ``pred``: ``[N, Q, T]``, ``target``: ``[N, T]``, ``quantiles``: ``[Q]``.
     """
     q = quantiles.to(device=pred.device, dtype=torch.float32)[None, :, None]
-    err = target.float()[:, None, :] - pred.float()
-    valid = torch.isfinite(err)
+    tgt = target.float()[:, None, :]
+    err = tgt - pred.float()
+    valid = torch.isfinite(err) & (tgt.abs() <= max_abs_target)
     losses = 2.0 * torch.maximum(q * err, (q - 1.0) * err)
     return torch.where(valid, losses, 0.0).sum() / valid.sum().clamp_min(1)
 
@@ -365,7 +368,7 @@ def evaluate_validation_suite(
         scale_t = scale[target_mask]
         pred_z = (pred_raw.float() - loc_t[:, None, :]) / scale_t[:, None, :]
         y_z = (y_full[target_mask, -H:].float() - loc_t) / scale_t
-        loss_z = float(pinball_loss(pred_z, y_z, model.quantiles))
+        loss_z = float(pinball_loss(pred_z, y_z, model.quantiles, max_abs_target=1e6))
 
         all_asinh.append(loss_asinh)
         all_zscore.append(loss_z)
