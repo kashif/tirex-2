@@ -198,16 +198,23 @@ def _cauker_task(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     idx = rng.integers(0, len(pool["cauker_target"]), size=batch_size)
     full_len = pool["cauker_target"].shape[-1]
-    start = int(rng.integers(0, max(1, full_len - length + 1)))
-    end = start + length
-    target = np.asarray(pool["cauker_target"][idx, :n_targets, start:end], dtype=np.float32)
+    start = int(rng.integers(0, max(1, full_len - length + 1))) if full_len > length else 0
+    end = start + min(full_len, length)
+
+    def _fit(arr: np.ndarray) -> np.ndarray:
+        if arr.shape[-1] == length:
+            return arr
+        pad = length - arr.shape[-1]
+        return np.pad(arr, [(0, 0)] * (arr.ndim - 1) + [(pad, 0)], mode="reflect").astype(np.float32)
+
+    target = _fit(np.asarray(pool["cauker_target"][idx, :n_targets, start:end], dtype=np.float32))
     past = (
-        np.asarray(pool["cauker_past"][idx, :n_past, start:end], dtype=np.float32)
+        _fit(np.asarray(pool["cauker_past"][idx, :n_past, start:end], dtype=np.float32))
         if n_past
         else np.empty((batch_size, 0, length), dtype=np.float32)
     )
     future = (
-        np.asarray(pool["cauker_future"][idx, :n_future, start:end], dtype=np.float32)
+        _fit(np.asarray(pool["cauker_future"][idx, :n_future, start:end], dtype=np.float32))
         if n_future
         else np.empty((batch_size, 0, length), dtype=np.float32)
     )
