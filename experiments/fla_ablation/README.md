@@ -33,26 +33,33 @@ Inspired by [`h2oai/timeh2o-v1`](https://huggingface.co/h2oai/timeh2o-v1#trainin
 
 ## Results
 
-### 0a. 55M Stage-2 Real + Synth (`D=512, 8L, 8H`, warm-started +30k x `B=32` = 1.92M cumulative tasks)
+### 0a. 55M Stage-3 Long-Context (`D=512, 8L, 8H`, `C=2048, H=128`, 60/40 De-Leaked Real + Synth, +20k x `B=32`)
+
+| Backbone | Params (Total / Uni) | Syn Val (asinh ↓) | Cov Gain ↑ | GIFT-Short-5 CRPS ↓ / MASE ↓ | GIFT-Broad-30 WQL ↓ | vs 120M Chronos-2 (Geomean ↓ / Wins) | fev-mini-6 SQL ↓ / WQL ↓ | TIME-6 CRPS ↓ / MASE ↓ | Speed (val/s ↑) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`kda`** (`KimiDeltaAttention`) | 57.8M / 32.6M | **0.2482** | +3.21% | **0.0984** / **1.809** | **0.2175** | **1.111x (7/30)** | **0.6054** / 0.3671 | 0.2499 / 0.9182 | **171k (2.84x)** |
+| **`xlstm`** (native TiRex-2) | 53.6M / 28.4M | 0.2640 | **+3.45%** | 0.1032 / 1.969 | 0.2205 | 1.144x (7/30) | 0.6395 / **0.3645** | **0.2495** / **0.9136** | 60k (1.0x) |
+
+**Full 55M Progression (`Stage-1 Pure Synth -> Stage-2 Real+Synth C=1024 -> Stage-3 Real+Synth C=2048, H=128`):**
+
+| Benchmark (Metric ↓) | `kda` 57.8M (`S1 -> S2 -> S3`) | `xlstm` 53.6M (`S1 -> S2 -> S3`) |
+| :--- | :---: | :---: |
+| **GIFT-Short-5** (CRPS) | `0.1151 -> 0.1044 ->` **`0.0984`** (-14.5%) | `0.1183 -> 0.1049 -> 0.1032` (-12.8%) |
+| **GIFT-Broad-30** (WQL mean) | `0.2326 -> 0.2237 ->` **`0.2175`** (-6.5%) | `0.2391 -> 0.2219 -> 0.2205` (-7.8%) |
+| **GIFT-30 vs 120M Chronos-2** (Geomean) | `1.201x -> 1.136x ->` **`1.111x`** | `1.236x -> 1.144x -> 1.144x` |
+| **fev-bench-mini** (SQL, 6 MV+cov) | `0.6433 -> 0.6042 ->` **`0.6054`** (`WQL 0.3671`) | `0.6696 -> 0.6561 -> 0.6395` (`WQL 0.3645`) |
+| **TIME-6** (CRPS, 6 MV) | `0.2587 -> 0.2530 ->` **`0.2499`** (-3.4%) | `0.2563 -> 0.2524 ->` **`0.2495`** (-2.7%) |
+
+*Extending to `context_len=2048, future_len=128` with 60% de-leaked real data (`real_pretrain_v2_L2176`, 154.6k windows) delivers another major leap for `kda`: GIFT-Short-5 breaks `< 0.10` (`0.0984`, -4.7% vs `xlstm`), GIFT-Broad-30 geomean vs 120M Chronos-2 drops to `1.111x` (7/30 wins including `solar/H 0.3220` vs `0.3462` with zero solar training data, `bitbrains_rnd/H`, `bitbrains_fast_storage/H`, `bitbrains_rnd/5T`, `electricity/D,W`, `hierarchical_sales/D`), long-horizon `fev` tasks drop sharply (`bizitobs_l2c_5T 0.779 -> 0.719`, `ETT_15T 0.638 -> 0.594`, `boomlet_1676 0.612 -> 0.582`), TIME-6 breaks `< 0.250`, and `kda` runs 2.84x faster than `xlstm`.*
+
+### 0b. 55M Stage-2 Real + Synth (`D=512, 8L, 8H`, `C=1024, H=64`, warm-started +30k x `B=32` = 1.92M cumulative tasks)
 
 | Backbone | Params (Total / Uni) | Syn Val (asinh ↓) | Cov Gain ↑ | GIFT-Short-5 CRPS ↓ / MASE ↓ | GIFT-Broad-30 WQL ↓ | vs 120M Chronos-2 (Geomean ↓ / Wins) | fev-mini-6 SQL ↓ / MASE ↓ | TIME-6 CRPS ↓ / MASE ↓ | Speed (val/s ↑) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`kda`** (`KimiDeltaAttention`) | 57.8M / 32.6M | **0.2444** | **+2.81%** | **0.1044** / 1.829 | 0.2237 | **1.136x** (5/30) | **0.6042** / **0.7286** | 0.2530 / 0.9184 | **510k (4.2x)** |
 | **`xlstm`** (native TiRex-2) | 53.6M / 28.4M | 0.2593 | +2.53% | 0.1049 / **1.806** | **0.2219** | 1.144x (**7/30**) | 0.6561 / 0.7863 | **0.2524** / **0.9124** | 122k (1.0x) |
 
-**Stage-1 (Pure Synth) -> Stage-2 (50/50 De-Leaked Real + Synth) Delta:**
-
-| Benchmark (Metric ↓) | `kda` 57.8M (`Stage-1 -> Stage-2`) | `xlstm` 53.6M (`Stage-1 -> Stage-2`) |
-| :--- | :---: | :---: |
-| **GIFT-Short-5** (CRPS) | `0.1151 ->` **`0.1044`** (-9.3%) | `0.1183 -> 0.1049` (-11.3%) |
-| **GIFT-Broad-30** (WQL mean) | `0.2326 -> 0.2237` (-3.8%) | `0.2391 ->` **`0.2219`** (-7.2%) |
-| **GIFT-30 vs Chronos-2** (Geomean) | `1.201x ->` **`1.136x`** | `1.236x -> 1.144x` |
-| **fev-bench-mini** (SQL, 6 MV+cov) | `0.6433 ->` **`0.6042`** (-6.1%) | `0.6696 -> 0.6561` (-2.0%) |
-| **TIME-6** (CRPS, 6 MV) | `0.2587 -> 0.2530` (-2.2%) | `0.2563 ->` **`0.2524`** (-1.5%) |
-
-*Adding 50% de-leaked real data drives a major jump across every benchmark (`us_births/M` CRPS `0.0249 -> 0.0150`, `solar/H` `0.395 -> 0.351`/`0.343`, GIFT-30 geomean vs 120M Chronos-2 down to `1.136x`). On multivariate + known-future covariates (`fev-bench-mini`), `kda` leads `xlstm` by `-7.9%` SQL (`0.6042` vs `0.6561`, including `-24%` on `epf_np`: `0.817` vs `1.080`) while matching univariate GIFT-Eval/TIME and running 4.2x faster at batched inference.*
-
-### 0b. 55M Stage-1 Pure Synthetic (`D=512, 8L, 8H`, 30k x `B=32` = 960k Pure-Synthetic Tasks)
+### 0c. 55M Stage-1 Pure Synthetic (`D=512, 8L, 8H`, `C=1024, H=64`, 30k x `B=32` = 960k Pure-Synthetic Tasks)
 
 | Backbone | Params (Total / Uni) | Train Speed | Syn Val (asinh ↓) | Cov Gain ↑ | GIFT-Short-5 CRPS ↓ / MASE ↓ | GIFT-Broad-30 WQL ↓ | vs Chronos-2 (Geomean ↓ / Wins) | fev-mini-6 SQL ↓ / MASE ↓ | TIME-6 CRPS ↓ / MASE ↓ | Speed (val/s ↑) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -143,14 +150,32 @@ python experiments/fla_ablation/train_ablation.py \
   --log-every 500 --eval-every 3000 --save-milestones 15000 \
   --skip-existing --num-workers 6 --prefetch 16 --seed 20261215
 
-# 4. Real-world zero-shot evaluation (GIFT-Eval Short-5, GIFT-Eval Broad-30, fev-bench-mini, TIME)
+# 4. 55M Stage-3 long-context continued pretraining (C=2048, H=128, 60/40 de-leaked real + synth)
+python experiments/fla_ablation/build_real_corpus.py \
+  --output-dir /home/kashif/Work/tsfm-autoresearch/data_cache/real_pretrain_v2_L2176 \
+  --total-len 2176
+
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONUNBUFFERED=1 \
+TRITON_CACHE_DIR=$HOME/.triton/cache TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 \
+python experiments/fla_ablation/train_ablation.py \
+  --backbones kda xlstm \
+  --output-dir output/fla_ablation_512_8L_stage3_ctx2048 \
+  --init-from output/fla_ablation_512_8L_stage2_real --init-tag final \
+  --real-data-dir /home/kashif/Work/tsfm-autoresearch/data_cache/real_pretrain_v2_L2176 \
+  --real-prob 0.60 --context-len 2048 --future-len 128 --steps 20000 --batch-size 32 \
+  --embedding-dim 512 --num-blocks 8 --num-heads 8 --input-ff-dim 1024 \
+  --lr 1e-4 --min-lr 1e-5 --warmup-steps 800 \
+  --log-every 500 --eval-every 2500 --save-milestones 10000 \
+  --skip-existing --num-workers 6 --prefetch 12 --seed 20261216
+
+# 5. Real-world zero-shot evaluation (GIFT-Eval Short-5, GIFT-Eval Broad-30, fev-bench-mini, TIME)
 python experiments/fla_ablation/evaluate_ablation.py \
-  --ablation-dir output/fla_ablation_512_8L_stage2_real \
+  --ablation-dir output/fla_ablation_512_8L_stage3_ctx2048 \
   --backbones kda xlstm --checkpoint-tag final --fev-tasks 6
 
-# 5. Forecast plots
+# 6. Forecast plots
 python experiments/fla_ablation/plot_forecasts.py \
-  --ablation-dir output/fla_ablation_512_8L_stage2_real \
+  --ablation-dir output/fla_ablation_512_8L_stage3_ctx2048 \
   --backbones xlstm kda --checkpoint-tag final \
-  --title-suffix "55M Stage-2 Real+Synth (50/50 De-Leaked, +30k x B=32)"
+  --title-suffix "55M Stage-3 Long-Context (C=2048, H=128, 60/40 Real+Synth)"
 ```
